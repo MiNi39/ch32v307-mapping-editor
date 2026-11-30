@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>键鼠映射</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10171d;color:#ecf4f6;font:16px system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:clamp(14px,3vw,32px)}header,.tools,.settings{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{justify-content:space-between}h1{font-size:26px;margin:0}button,select,input{color:inherit;background:#243640;border:1px solid #526976;border-radius:6px;font:inherit;padding:7px}button{cursor:pointer}
+button:disabled{opacity:.5}button.primary{background:#146765}small,output{color:#bdd0d7}.tools,.settings{margin:14px 0}
+#scene{position:relative;width:100%;aspect-ratio:16/9;background:#1b282f;outline:1px solid #556a75;overflow:hidden;touch-action:none}
+#photo{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.marker{position:absolute;transform:translate(-50%,-50%);border:2px solid #ffcb77;border-radius:18px;background:#3b291ace;color:white;padding:2px 6px;font-size:13px;touch-action:none}
+.zone{display:grid;place-items:center;color:white;border:2px dashed #7bdec9;background:#16826c38;padding:0;border-radius:4px}
+.circle{border-radius:50%}.active{outline:2px solid white;outline-offset:2px;z-index:2}
+label{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}input[type=file]{max-width:240px}input[type=range]{width:110px}
+#status{display:block;margin:10px 0;line-height:1.5}fieldset{border:0;padding:0;margin:0}fieldset:disabled #scene{pointer-events:none}
+</style>
+<main><header><h1>键鼠映射</h1><button id="connect">进入配置</button></header>
+<output id="status" role="status">将板子直接连接手机，点「进入配置」并选择 USB 设备。</output>
+<fieldset id="panel" disabled><div class="tools"><label>游戏截图 <input id="file" type="file" accept="image/*"></label>
+<select id="items" aria-label="选择映射"></select><button id="bind">绑定实体键</button><button id="remove">删除键位</button></div>
+<div id="scene" aria-label="截图编辑画布"><img id="photo" hidden alt="游戏整屏截图"><div id="marks"></div></div>
+<small>选择映射后点画面定位，也可以直接拖动标记。绑定实体键后，按连接到板子的键盘或鼠标按钮。</small>
+<div class="settings">
+<label>轮盘半径 <input id="radius" type="range" min="1" max="45" step=".1"></label>
+<label>视角宽 <input id="width" type="range" min="2" max="99"></label>
+<label>视角高 <input id="height" type="range" min="2" max="99"></label>
+<label>灵敏度 <input id="gain" type="number" min="1" max="128" style="width:68px"></label>
+<label>横屏校正 <select id="turns"><option value="0">0°</option><option value="1">顺时针 90°</option><option value="2">180°</option><option value="3">逆时针 90°</option></select></label>
+</div><button class="primary" id="save">保存到板子</button> <button id="reload">重读已保存布局</button> <button id="exit" hidden>退出配置</button></fieldset></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), max=32767, count=12, size=92;
+const msg=text=>{$('status').textContent=text};
+let dev, http=false, layout, revision, selected=-1, drag=null, preview, watching=0, busy=false, placing=false;
+function crc32(bytes){
+  let crc=-1;
+  for(const byte of bytes){crc^=byte; for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)}
+  return (~crc)>>>0;
+}
+const transfer=(request,value=0)=>({requestType:'vendor',recipient:'interface',request,value,index:1});
+async function read(req,part,len){
+  const r=await dev.controlTransferIn(transfer(req,part),len);
+  if(r.status!=='ok'||r.data?.byteLength!==len)throw Error('板子未返回配置数据，请检查连接及固件版本');
+  return r.data;
+}
+async function write(req,part,data){
+  const r=await dev.controlTransferOut(transfer(req,part),data);
+  if(r.status!=='ok'||r.bytesWritten!==data.byteLength)throw Error('板子未接收完整布局');
+}
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function switchMode(open){
+  await write(84,0,Uint8Array.of(Number(open)));
+  for(let i=0;i<35;i++){
+    if((await read(84,0,1)).getUint8(0)===Number(open))return;
+    await sleep(50);
+  }
+  throw Error('未确认模式切换');
+}
+async function api(path,method='GET'){
+  const res=await fetch(path,{method,cache:'no-store'});
+  if(!res.ok)throw Error(res.status===409?'布局版本已变化，请重读':('板子返回 '+res.status));
+  return res.text();
+}
+function unpack(bytes){
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength), result=[];
+  for(let i=0;i<size;i+=2)result.push(view.getUint16(i,true));
+  return result;
+}
+function pack(){
+  const bytes=new Uint8Array(size),view=new DataView(bytes.buffer);
+  layout.forEach((v,i)=>view.setUint16(i*2,v,true));return bytes;
+}
+async function readLayout(){
+  if(http){
+    const [v,h]=(await api('/layout')).split(' ');
+    if(!/^[a-f0-9]{184}$/.test(h))throw Error('固件版本不匹配');
+    revision=Number(v);layout=unpack(Uint8Array.from(h.match(/../g),v=>parseInt(v,16)));
+  }else{
+    const meta=await read(80,0,12);
+    if(meta.getUint8(11)!==2)throw Error('固件版本不匹配');
+    const bytes=new Uint8Array(size);
+    bytes.set(new Uint8Array((await read(81,0,48)).buffer));
+    bytes.set(new Uint8Array((await read(81,1,44)).buffer),48);
+    revision=meta.getUint32(0,true);
+    if((await read(80,0,12)).getUint32(0,true)!==revision)throw Error('布局变化，请重读');
+    layout=unpack(bytes);
+  }
+  selected=-1; placing=false; $('panel').disabled=false; refresh();msg('已读取板上保存的布局');
+}
+function keyName(k){
+  if(k>=4&&k<=29)return String.fromCharCode(65+k-4);
+  if(k>=30&&k<=39)return String((k-29)%10);
+  return ({40:'Enter',41:'Esc',44:'空格',224:'左 Ctrl',225:'左 Shift',226:'左 Alt',257:'鼠标左键',258:'鼠标右键',259:'鼠标中键'})[k]||('键 '+k);
+}
+const indexOfPos=id=>id===-2?2:id===-1?0:11+3*id;
+function render(){
+  const marks=$('marks');marks.replaceChildren();
+  function place(id,label,classes,w,h){
+    const pos=indexOfPos(id), marker=document.createElement('button'); marker.type='button';
+    marker.dataset.id=id;marker.textContent=label;marker.className='marker '+classes+(selected===id?' active':'');
+    marker.style.left=layout[pos]/max*100+'%';marker.style.top=layout[pos+1]/max*100+'%';
+    if(w){marker.style.width=w*200/max+'%';marker.style.height=h*200/max+'%'}
+    marks.append(marker);
+  }
+  place(-2,'视角','zone',layout[6],layout[7]);place(-1,'WASD','zone circle',layout[4],layout[5]);
+  for(let i=0;i<count;i++)if(layout[10+i*3])place(i,keyName(layout[10+i*3]),'');
+}
+function refresh(){
+  const items=$('items');items.replaceChildren(new Option('WASD 轮盘','-1'),new Option('鼠标视角','-2'));
+  for(let i=0;i<count;i++)if(layout[10+i*3])items.add(new Option(keyName(layout[10+i*3]),i));
+  items.value=selected;$('remove').disabled=selected<0;
+  const r=$('scene').getBoundingClientRect();
+  $('radius').value=100*layout[5]*r.height/(max*Math.min(r.width,r.height));
+  $('width').value=200*layout[6]/max;$('height').value=200*layout[7]/max;
+  $('gain').value=layout[8];$('turns').value=layout[9];render();
+}
+function dirty(){msg('有未保存的修改');render()}
+$('items').onchange=()=>{selected=Number($('items').value);placing=true;refresh();msg('点截图放置所选映射')};
+function position(e){
+  const r=$('scene').getBoundingClientRect(), pos=indexOfPos(selected);
+  const unit=n=>Math.round(max*Math.max(0,Math.min(1,n)));
+  layout[pos]=unit((e.clientX-r.left)/r.width);layout[pos+1]=unit((e.clientY-r.top)/r.height);dirty();
+}
+$('scene').onpointerdown=e=>{
+  if(busy||drag!==null||$('panel').disabled)return;
+  const id=e.target.closest('.marker')?.dataset.id;
+  const moveHere=placing||id===undefined;
+  if(!moveHere)selected=Number(id);placing=false;
+  drag=e.pointerId;$('scene').setPointerCapture(drag);refresh();
+  if(moveHere)position(e);
+};
+$('scene').onpointermove=e=>{if(drag===e.pointerId)position(e)};
+$('scene').onpointerup=$('scene').onpointercancel=()=>{drag=null};
+$('file').onchange=()=>{
+  const f=$('file').files[0];if(!f)return;
+  if(preview)URL.revokeObjectURL(preview);
+  preview=URL.createObjectURL(f);const img=$('photo');
+  img.onload=()=>{$('scene').style.aspectRatio=img.naturalWidth+'/'+img.naturalHeight;img.hidden=false;refresh()};
+  img.src=preview;
+};
+$('radius').oninput=()=>{const r=$('scene').getBoundingClientRect(),px=Math.min(r.width,r.height)*Number($('radius').value)/100;
+  layout[4]=Math.max(1,Math.round(max*px/r.width));layout[5]=Math.max(1,Math.round(max*px/r.height));dirty()};
+for(const [id,index] of [['width',6],['height',7]])$(id).oninput=()=>{layout[index]=Math.round(max*Number($(id).value)/200);dirty()};
+$('gain').onchange=()=>{layout[8]=Math.max(1,Math.min(128,Math.round(Number($('gain').value)||1)));refresh();dirty()};
+$('turns').onchange=()=>{layout[9]=Number($('turns').value);dirty()};
+$('remove').onclick=()=>{if(selected<0)return;layout.fill(0,10+3*selected,13+3*selected);selected=-1;refresh();dirty()};
+async function keyState(){
+  if(http)return (await api('/key')).split(' ').map(Number);
+  const m=await read(80,0,12);return [m.getUint32(4,true),m.getUint16(8,true)];
+}
+$('bind').onclick=async()=>{
+  const token=++watching;
+  try{
+    const [before]=await keyState();msg('请按实体键盘或鼠标按钮…');
+    for(let i=0;i<120&&token===watching;i++){
+      await sleep(125);if(token!==watching)return;
+      const [after,k]=await keyState();if(after===before||!k)continue;
+      let slot=-1,free=-1;
+      for(let j=0;j<count;j++){const key=layout[10+3*j];if(key===k)slot=j;if(!key&&free<0)free=j}
+      if(slot<0){if(free<0)throw Error('已用完 12 个键位，请先删除一个');
+        slot=free;layout.splice(10+3*slot,3,k,16384,16384)}
+      selected=slot;placing=true;refresh();msg('已选 '+keyName(k)+'，点截图定位后保存');return;
+    }if(token===watching)msg('等待按键超时');
+  }catch(e){msg(e.message)}
+};
+async function action(fn){
+  if(busy)return;busy=true;++watching;$('panel').disabled=true;$('connect').disabled=true;
+  try{await fn()}catch(e){msg(e.message)}
+  finally{busy=false;$('connect').disabled=!!layout;$('panel').disabled=!layout}
+}
+$('connect').onclick=()=>action(async()=>{
+  if(!navigator.usb)throw Error('需要支持 WebUSB 的 Android Chrome，并从 HTTPS 安全页面打开');
+  if(dev?.opened)await dev.close();
+  dev=await navigator.usb.requestDevice({filters:[{vendorId:0x1a86,productId:0xfe0b}]});
+  await dev.open();if(!dev.configuration)await dev.selectConfiguration(1);
+  await dev.claimInterface(1);http=false;
+  try{
+    await switchMode(true);await readLayout();$('exit').hidden=false;
+  }catch(e){
+    try{await switchMode(false)}catch{}
+    await dev.close();throw e;
+  }
+});
+$('exit').onclick=()=>action(async()=>{
+  await switchMode(false);layout=null;$('exit').hidden=true;
+  await dev.close();msg('已退出配置，可以返回游戏。');
+});
+$('reload').onclick=()=>action(readLayout);
+$('save').onclick=()=>action(async()=>{
+  const bytes=pack(),expected=Array.from(bytes);
+  if(http){
+    const hex=expected.map(n=>n.toString(16).padStart(2,'0')).join('');
+    await api('/save/'+revision+'/'+crc32(bytes)+'/'+hex,'PUT');
+  }else{
+    const meta=new DataView(new ArrayBuffer(8));meta.setUint32(0,revision,true);meta.setUint32(4,crc32(bytes),true);
+    await write(82,0,meta);await write(83,0,bytes.slice(0,48));await write(83,1,bytes.slice(48));
+    let done=false;
+    for(let n=0;n<40;n++){const s=(await read(80,0,12)).getUint8(10);
+      if(s===3){done=true;break}if(s===4)throw Error('布局版本变化，请重读');if(s===5)throw Error('Flash 校验失败');await sleep(75)}
+    if(!done)throw Error('尚未确认保存结果，请重读');
+  }
+  await readLayout();
+  if(!pack().every((v,i)=>v===expected[i]))throw Error('回读布局与保存内容不同');
+  msg(http?'已保存到板子，按 USER 退出。':'已保存到板子，点「退出配置」即可返回游戏。');
+});
+navigator.usb?.addEventListener('disconnect',e=>{if(e.device===dev){layout=null;++watching;$('panel').disabled=true;$('connect').disabled=false;msg('板子已断开')}});
+setInterval(async()=>{
+  if(!layout||busy||document.hidden)return;
+  try {
+    if(http){if((await api('/mode')).trim()!=='1')throw Error()}
+    else await read(80,0,12);
+  } catch {
+    if(busy)return;
+    ++watching;layout=null;$('panel').disabled=true;$('connect').disabled=false;
+    msg('配置已关闭或连接中断。点「进入配置」重新连接。');
+    if(http)msg('配置已关闭。再次按 USER 后刷新网页。');
+  }
+},2000);
+if(location.protocol==='http:'){
+  api('/mode').then(async value=>{if(value.trim()!=='1')throw Error();http=true;await action(readLayout)}).catch(()=>{});
+}
+</script></html>
